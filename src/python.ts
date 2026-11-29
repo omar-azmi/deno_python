@@ -4,66 +4,81 @@
 */
 
 import { currentOs } from "./deps.ts"
-import { loadDynamicLibrary } from "./ffi/mod.ts"
+import type { LoadDynamicLibraryResult, PySymbols } from "./ffi/mod.ts"
 import { cstr, SliceItemRegExp } from "./funcdefs.ts"
 
 
-const py = loadDynamicLibrary().symbols
+let py: Deno.DynamicLibrary<typeof PySymbols>["symbols"]
 
-const refregistry = new FinalizationRegistry(py.Py_DecRef)
-// keep tracks of all callbacks, because JS can incorrectly GC them
-// using callback.destroy will remove the callback from this map
-const callbacks: { [id: number]: Callback } = {}
+// this registry basically provides a callback capability on any js-object (the `target`) that,
+// upon garbage collection (of the `target`) will trigger the callback function with the held-value (`py_object_ptr`).
+// in essence, what it enables us to do is that whenever a js-object associated with an underlying py-object goes out of scope,
+// our garbage collector will also call the reference counting decrementing python function for that py-object,
+// so that the py-object can also be freed on the python side of things, and not remain unnecessarily alive forever.
+const refregistry = new FinalizationRegistry((py_object_ptr: Deno.PointerValue) => {
+	py.Py_DecRef(py_object_ptr)
+})
 
-/** Symbol used on proxied Python objects to point to the original PyObject object.
- * Can be used to implement PythonProxy and create your own proxies.
+export interface StartPythonRuntimeResult {
+	state: "started" | "already-running" | "stopped"
+	details: string
+}
+
+export const startPythonRuntime = (loaded_library_result: LoadDynamicLibraryResult<typeof PySymbols>): StartPythonRuntimeResult => {
+	if (py !== undefined) { return { state: "already-running", details: "" } }
+	if (loaded_library_result.success) {
+		py = loaded_library_result.dl!.symbols
+		return { state: "started", details: loaded_library_result.details }
+	}
+	// TODO: handle an already stopped service.
+	// if (someone_has_called loaded_library_result.dl.close()) { return { state: "stopped", details: "" } }
+	throw new Error(`[startPythonRuntime]: failed to initialize the python dynamic library.`, { cause: loaded_library_result.details })
+}
+
+/** keeps track of all callbacks, because js can incorrectly garbage-collect them.
+ * using {@link Callback.destroy} will remove the callback from this map.
+*/
+const callbacks = new Set<Callback>
+
+/** a special symbol used on proxied python objects in order to point towards the original {@link PyObject} held within it.
+ * this can be used to implement your own custom python object proxies by simply implementing the {@link PythonProxy} interface.
  *
- * See `PyObject#proxy` for more info on proxies.
+ * also see {@link PyObject.proxy} for more information on proxies.
 */
 export const ProxiedPyObject = Symbol("ProxiedPyObject")
 
-/** Proxied Python object.
+/** represents a proxied python object.
  *
- * When an object implements this interface, the object will not be converted
- * to a Python Object and the original PyObject will be used.
+ * when an object implements this interface, the object will not be converted to a {@link PyObject},
+ * and instead the original {@link PyObject} held within it will be used.
 */
 export interface PythonProxy {
 	[ProxiedPyObject]: PyObject
 }
 
-/** JS types that can be converted to Python Objects.
+/** javascript types that can be converted to python objects ({@link PyObject}).
  *
+ * below are the conversion rules:
  * - `number` becomes `int` or `float` depending on its value.
- *   If you need to specifically use `float` or `int`, use the
- *   `python.float` or `python.int` classes, like:
- *   `python.float(42.0)`. Note that they become PyObjects,
- *   not JS values but are still easily passable to Python.
+ *   if you need to specifically use `float` or `int`, use the {@link python.float}
+ *   or {@link python.int} classes, like so: `python.float(42.0)`.
+ * - `bigint` currently is casted as number and then transformed to `int` python type.
+ * - `null` and `undefined` become `None` in python.
+ *   note that calling {@link PyObject.valueOf} on a python `None` will always return a `null`,
+ *   even if the original `None` came about from an `undefined` value.
+ * - `boolean` becomes `bool` in python.
+ * - `string` and `symbol` become `str` in python.
+ * - `Array` becomes a `list` in python.
+ * - `Map` and regular objects becomes `dict` in python.
+ *   note that calling {@link PyObject.valueOf} on a python `dict` will always return a `Map`.
+ *   this is because javascript objects can only have string keys, while python dictionaries can hold any type.
+ * - `Set` becomes a `set` in python.
+ * - {@link Callback} (a custom type) becomes a python function.
+ *   the first argument passed is an object containing `kwargs`, and rest of the arguments are positional.
  *
- * - `bigint` currently is casted as number and then transformed
- *   to `int` Python type.
- *
- * - `null` and `undefined` becomes `None` in Python. Note that when
- *   calling `valueOf` on PyObject, it is always `null`.
- *
- * - `boolean` becomes `bool` in Python.
- *
- * - `string` and `Symbol` becomes `str` in Python.
- *
- * - `Array` becomes `list` in Python.
- *
- * - `Map` and other objects becomes `dict` in Python. Note that when
- *   calling `valueOf` on PyObject, it is always `Map` because JS object
- *   can only have string keys, while Python dict can have any type.
- *
- * - `Set` becomes `set` in Python.
- *
- * - `Callback` (custom type) becomes a Python function. First argument
- *   passed is an object containing kwargs and rest arguments are
- *   positional.
- *
- * If you pass a PyObject, it is used as-is.
- *
- * If you pass a PythonProxy, its original PyObject will be used.
+ * a few other types are not converted and handled differently:
+ * - if you pass a {@link PyObject} to a conversion function, it will be used as-is (no conversion).
+ * - if you pass a {@link PythonProxy} object, its original/internal {@link PyObject} will be used.
 */
 export type PythonConvertible =
 	| number
@@ -74,25 +89,20 @@ export type PythonConvertible =
 	| boolean
 	| PyObject
 	| string
-	// deno-lint-ignore ban-types
-	| Symbol
+	| symbol
 	| PythonProxy
-	| PythonConvertible[]
+	| Array<PythonConvertible>
 	| { [key: string]: PythonConvertible }
 	| Map<PythonConvertible, PythonConvertible>
 	| Set<PythonConvertible>
 	| Callback
 
-export type PythonJSCallback = (
-	kwargs: any,
-	...args: any[]
-) => PythonConvertible
+export type PythonJSCallback = (kwargs: any, ...args: any[]) => PythonConvertible
 
-/** An argument that can be passed to PyObject calls to indicate that the
- * argument should be passed as a named one.
+/** an argument that can be passed to _function type_ {@link PyObject}'s call parameters ({@link PyObject.call}),
+ * to indicate that the argument is a _named keyword argument_ in python, as opposed to a positional argument.
  *
- * It is allowed to pass named argument like this along with the `named` arg in
- * `PyObject#call` because of the use in proxy objects.
+ * TODO: change to named argument**S**, and allow it to hold multiple keyword arguments.
 */
 export class NamedArgument {
 	name: string
@@ -104,12 +114,11 @@ export class NamedArgument {
 	}
 }
 
-/** Template Tag to create Keyword Arguments easily
+/** a template tag to create column separated keyword arguments conveniently.
  *
- * Ex:
- *
+ * @example
  * ```ts
- * some_python_function(kw`name=${value}`);
+ * some_python_function(kw`name=${name_value}, place=${place_value}`);
  * ```
 */
 export function kw(
@@ -119,26 +128,21 @@ export function kw(
 	return new NamedArgument(strings[0].split("=")[0].trim(), value)
 }
 
-/** Wraps a JS function into Python callback which can be
- * passed to Python land. It must be destroyed explicitly
- * to free up resources on Rust-side.
+/** this class wraps a javascript function into a python callback, so that it can be passed over to the python side.
+ * you must destroy it explicitly afterwards (via {@link destroy}) to free up the underlying v8/rust resources.
  *
- * Example:
+ * @example
  * ```ts
- * // Creating
- * const add = new Callback((_, a: number, b: number) => {
- * 	return a + b;
- * });
- * // or
- * const add = new Callback((kw: { a: number, b: number }) => {
- * 	return kw.a + kw.b;
- * });
+ * // creating a callback:
+ * const add = new Callback((_, a: number, b: number) => { return a + b })
+ * // or:
+ * const add = new Callback((kw: { a: number, b: number }) => { return kw.a + kw.b })
  *
- * // Usage
- * some_python_func(add);
+ * // usage:
+ * some_python_func(add)
  *
- * // Destroy
- * add.destroy();
+ * // destruction:
+ * add.destroy()
  * ```
 */
 export class Callback {
@@ -146,9 +150,6 @@ export class Callback {
 		parameters: ["pointer", "pointer", "pointer"]
 		result: "pointer"
 	}>
-
-	static #nextId = 0
-	#id: number
 
 	// Keep native-facing buffers alive for as long as this Callback exists
 	/** @private */
@@ -159,8 +160,7 @@ export class Callback {
 	_docBuf?: Uint8Array<ArrayBuffer>
 
 	constructor(public callback: PythonJSCallback) {
-		this.#id = Callback.#nextId++
-		callbacks[this.#id] = this
+		callbacks.add(this)
 		this.unsafe = new Deno.UnsafeCallback(
 			{
 				parameters: ["pointer", "pointer", "pointer"],
@@ -206,7 +206,7 @@ export class Callback {
 
 	destroy() {
 		this.unsafe.close()
-		delete callbacks[this.#id]
+		callbacks.delete(this)
 	}
 }
 
