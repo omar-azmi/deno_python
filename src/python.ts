@@ -3,7 +3,7 @@
  * @module
 */
 
-import { currentOs } from "./deps.ts"
+import { currentOs, isArray, isRecord, object_entries } from "./deps.ts"
 import type { LoadDynamicLibraryResult, PySymbols } from "./ffi/mod.ts"
 import { cstr, SliceItemRegExp } from "./funcdefs.ts"
 
@@ -38,7 +38,7 @@ export const startPythonRuntime = (loaded_library_result: LoadDynamicLibraryResu
 /** keeps track of all callbacks, because js can incorrectly garbage-collect them.
  * using {@link Callback.destroy} will remove the callback from this map.
 */
-const callbacks = new Set<Callback>
+const callbacks = new Set<Callback>()
 
 /** a special symbol used on proxied python objects in order to point towards the original {@link PyObject} held within it.
  * this can be used to implement your own custom python object proxies by simply implementing the {@link PythonProxy} interface.
@@ -61,7 +61,7 @@ export interface PythonProxy {
  * below are the conversion rules:
  * - `number` becomes `int` or `float` depending on its value.
  *   if you need to specifically use `float` or `int`, use the {@link python.float}
- *   or {@link python.int} classes, like so: `python.float(42.0)`.
+ *   or {@link python.int} classes, like so: `python.float([42.0])`.
  * - `bigint` currently is casted as number and then transformed to `int` python type.
  * - `null` and `undefined` become `None` in python.
  *   note that calling {@link PyObject.valueOf} on a python `None` will always return a `null`,
@@ -99,35 +99,6 @@ export type PythonConvertible =
 
 export type PythonJSCallback = (kwargs: any, ...args: any[]) => PythonConvertible
 
-/** an argument that can be passed to _function type_ {@link PyObject}'s call parameters ({@link PyObject.call}),
- * to indicate that the argument is a _named keyword argument_ in python, as opposed to a positional argument.
- *
- * TODO: change to named argument**S**, and allow it to hold multiple keyword arguments.
-*/
-export class NamedArgument {
-	name: string
-	value: PyObject
-
-	constructor(name: string, value: PythonConvertible) {
-		this.name = name
-		this.value = PyObject.from(value)
-	}
-}
-
-/** a template tag to create column separated keyword arguments conveniently.
- *
- * @example
- * ```ts
- * some_python_function(kw`name=${name_value}, place=${place_value}`);
- * ```
-*/
-export function kw(
-	strings: TemplateStringsArray,
-	value: PythonConvertible,
-): NamedArgument {
-	return new NamedArgument(strings[0].split("=")[0].trim(), value)
-}
-
 /** this class wraps a javascript function into a python callback, so that it can be passed over to the python side.
  * you must destroy it explicitly afterwards (via {@link destroy}) to free up the underlying v8/rust resources.
  *
@@ -139,7 +110,7 @@ export function kw(
  * const add = new Callback((kw: { a: number, b: number }) => { return kw.a + kw.b })
  *
  * // usage:
- * some_python_func(add)
+ * some_python_func([add], {})
  *
  * // destruction:
  * add.destroy()
@@ -297,8 +268,8 @@ export class PyObject {
 		const scope = this
 		// Not using arrow function here because it disallows
 		// `new` operator being used.
-		function object(...args: any[]) {
-			return scope.call(args)?.proxy
+		function object(positional?: PythonConvertible[], named?: Record<string, PythonConvertible>) {
+			return scope.call(positional, named)?.proxy
 		}
 
 		Object.defineProperty(object, Symbol.for("Deno.customInspect"), {
@@ -424,20 +395,18 @@ export class PyObject {
 
 				return this.hasAttr(name) ||
 					(this.isInstance(python.dict) &&
-						this.proxy.__contains__(name).valueOf()) ||
+						this.proxy.__contains__([name]).valueOf()) ||
 					name in object
 			},
 		}) as any
 	}
 
-	/** Calls Python `isinstance` function.
-	*/
+	/** Calls Python `isinstance` function. */
 	isInstance(cls: PythonConvertible): boolean {
 		return py.PyObject_IsInstance(this.handle, PyObject.from(cls).handle) !== 0
 	}
 
-	/** Performs an equals operation on the Python object.
-	*/
+	/** Performs an equals operation on the Python object. */
 	equals(rhs: PythonConvertible): boolean {
 		const rhsObject = PyObject.from(rhs)
 		const comparison = py.PyObject_RichCompareBool(
@@ -487,7 +456,7 @@ export class PyObject {
 				} else if (ProxiedPyObject in v) {
 					const proxy = v as PythonProxy
 					return proxy[ProxiedPyObject]
-				} else if (Array.isArray(v)) {
+				} else if (isArray(v)) {
 					const list = py.PyList_New(v.length)
 					for (let i = 0; i < v.length; i++) {
 						py.PyList_SetItem(list, i, PyObject.from(v[i]).owned.handle)
@@ -556,21 +525,7 @@ export class PyObject {
 					}
 					return new PyObject(set)
 				} else {
-					const dict = py.PyDict_New()
-					for (
-						const [key, value] of (v instanceof Map ? v.entries() : Object.entries(v))
-					) {
-						const keyObj = PyObject.from(key)
-						const valueObj = PyObject.from(value)
-						py.PyDict_SetItem(
-							dict,
-							keyObj.owned.handle,
-							valueObj.owned.handle,
-						)
-						py.Py_DecRef(keyObj.handle)
-						py.Py_DecRef(valueObj.handle)
-					}
-					return new PyObject(dict)
+					return this.newDict(v)
 				}
 			}
 
@@ -609,6 +564,64 @@ export class PyObject {
 			default:
 				throw new TypeError(`Unsupported type: ${typeof v}`)
 		}
+	}
+
+	static fromSlice() {
+		// TODO: migrate the `toSlice` method to here.
+	}
+
+	// TODO: create `newRaw${BuiltInType}` and `new${BuiltInType}` static methods for all builtin types, and reduce the clutter of the `from` method.
+
+	/** {@inheritDoc newTuple} */
+	protected static newRawTuple(value: Array<PythonConvertible>): Deno.PointerValue {
+		const
+			py_objects = value.map((value) => this.from(value)),
+			length = py_objects.length,
+			py_tuple_ptr = py.PyTuple_New(length)
+		for (let i = 0; i < length; i++) {
+			py.PyTuple_SetItem(py_tuple_ptr, i, py_objects[i].owned.handle)
+		}
+		return py_tuple_ptr
+	}
+
+	/** creates a new python `tuple` from the given javascript array of convertible objects.
+	 *
+	 * @param value an array of {PythonConvertible} objects.
+	 * @returns a python object.
+	*/
+	static newTuple(value: Array<PythonConvertible>): PyObject {
+		return new PyObject(this.newRawTuple(value))
+	}
+
+	/** {@inheritDoc newDict} */
+	protected static newRawDict(value: Record<PropertyKey, PythonConvertible> | Map<PythonConvertible, PythonConvertible>): Deno.PointerValue {
+		const
+			py_dict_ptr = py.PyDict_New(),
+			entries = value instanceof Map
+				? value.entries()
+				: object_entries(value)
+		for (const [key, value] of entries) {
+			const
+				py_key = this.from(key),
+				py_value = this.from(value)
+			py.PyDict_SetItem(
+				py_dict_ptr,
+				py_key.owned.handle,
+				py_value.owned.handle,
+			)
+			py.Py_DecRef(py_key.handle)
+			py.Py_DecRef(py_value.handle)
+		}
+		return py_dict_ptr
+	}
+
+	/** creates a new python `dict` from the given javascript array of convertible objects.
+	 *
+	 * @param value a regular record object (key-value pair `Object`) or a hashmap (`Map`).
+	 * @returns a python object.
+	*/
+	static newDict(value: Record<PropertyKey, PythonConvertible> | Map<PythonConvertible, PythonConvertible>): PyObject {
+		return new PyObject(this.newRawDict(value))
 	}
 
 	/** Tries to get the attribute, returns undefined otherwise.
@@ -786,57 +799,48 @@ export class PyObject {
 		}
 	}
 
-	/** Call the PyObject as a Python function. */
+	/** call this {@link PyObject} as a python function.
+	 *
+	 * @example
+	 * ```ts
+	 * no_args_fn.call()
+	 * pos_args_fn.call([1, 2, 3, 4])
+	 * kw_args_fn.call([], { key1: "value1", key2: "value2" })
+	 * pos_and_kw_args_fn.call([1, 2, 3, 4], { key1: "value1", key2: "value2" })
+	 * ```
+	*/
 	call(
-		positional: (PythonConvertible | NamedArgument)[] = [],
+		positional: PythonConvertible[] = [],
 		named: Record<string, PythonConvertible> = {},
 	): PyObject {
-		// count named arguments
-		const namedCount = positional.filter(
-			(arg) => arg instanceof NamedArgument,
-		).length
-
-		const positionalCount = positional.length - namedCount
-		if (positionalCount < 0) {
-			throw new TypeError(
-				`${this.toString()} requires at least ${namedCount} arguments, but only ${positional.length} were passed`,
-			)
+		// non-exhaustive type checking, just to avoid common pitfalls from users.
+		if (!isArray(positional)) {
+			throw new TypeError("[PyObject.call] a proxied python function's positional arguments must be an array.")
+		}
+		if (
+			!isRecord(named)
+			|| named instanceof Map
+			|| named instanceof Set
+		) {
+			throw new TypeError("[PyObject.call] a proxied python function's named keyword arguments must be a record (`Record<string, PythonConvertible>`).")
 		}
 
-		const args = py.PyTuple_New(positionalCount)
-
-		let startIndex = 0
-		for (let i = 0; i < positional.length; i++) {
-			const arg = positional[i]
-			if (arg instanceof NamedArgument) {
-				named[arg.name] = arg.value
-			} else {
-				py.PyTuple_SetItem(args, startIndex++, PyObject.from(arg).owned.handle)
-			}
-		}
-		const kwargs = py.PyDict_New()
-		for (const [key, value] of Object.entries(named)) {
-			py.PyDict_SetItemString(
-				kwargs,
-				cstr(key),
-				PyObject.from(value).owned.handle,
-			)
-		}
-		const result = py.PyObject_Call(
-			this.handle,
-			args,
-			kwargs,
-		)
+		const
+			args = PyObject.newRawTuple(positional),
+			kwargs = PyObject.newRawDict(named),
+			// TODO: in the future, replace `PyObject_Call` with `PyObject_VectorCall` (which will need to be added to the symbols as well),
+			// as it does not require a dict for kwargs, and hence saves up time without string hashing.
+			result_ptr = py.PyObject_Call(this.handle, args, kwargs)
 
 		py.Py_DecRef(args)
 		py.Py_DecRef(kwargs)
 
 		maybeThrowError()
 
-		const pyObject = new PyObject(result)
-		// PyObject_Call returns a new reference. Register it so GC releases it.
-		refregistry.register(pyObject, result)
-		return pyObject
+		const py_result_object = new PyObject(result_ptr)
+		// `PyObject_Call` returns a new reference. we must register it so GC releases it later.
+		refregistry.register(py_result_object, result_ptr)
+		return py_result_object
 	}
 
 	/** Returns `str` representation of the Python object. */
@@ -867,7 +871,7 @@ export class PythonError extends Error {
 		let stack: string | undefined
 		if (!traceback.isNone) {
 			const tb = python.import("traceback")
-			stack = (tb.format_tb(traceback).valueOf() as string[]).join("")
+			stack = (tb.format_tb([traceback]).valueOf() as string[]).join("")
 			message += stack
 		}
 
@@ -922,9 +926,6 @@ export class Python {
 	/** Python `Ellipsis` type proxied object */
 	Ellipsis: any
 
-	/** Shortcut to kw function (template string tag) */
-	kw = kw
-
 	constructor() {
 		py.Py_Initialize()
 		this.builtins = this.import("builtins")
@@ -950,7 +951,7 @@ export class Python {
 		sys.argv = [""]
 
 		if (currentOs === "darwin") {
-			sys.executable = os.path.join(sys.exec_prefix, "bin", "python3")
+			sys.executable = os.path.join([sys.exec_prefix, "bin", "python3"])
 		}
 	}
 
@@ -968,7 +969,7 @@ export class Python {
 		const module = py.PyImport_ExecCodeModule(
 			cstr(name ?? "__main__"),
 			PyObject.from(
-				this.builtins.compile(code, name ?? "__main__", "exec"),
+				this.builtins.compile([code, name ?? "__main__", "exec"]),
 			)
 				.handle,
 		)
@@ -1057,7 +1058,7 @@ function isSlice(value: unknown): boolean {
 function toSlice(sliceList: string): PyObject {
 	if (sliceList.includes(",")) {
 		const pySlicesHandle = sliceList.split(",").map(toSlice)
-		return python.tuple(pySlicesHandle)[ProxiedPyObject]
+		return python.tuple([pySlicesHandle])[ProxiedPyObject]
 	} else if (/^\s*-?\d+\s*$/.test(sliceList)) {
 		return PyObject.from(parseInt(sliceList))
 	} else if (/^\s*\.\.\.\s*$/.test(sliceList)) {

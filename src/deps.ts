@@ -3,9 +3,10 @@
 import { getSystemInfo, identifyCurrentRuntime } from "@oazmi/kitchensink/crossenv"
 
 
+export { object_entries, object_fromEntries } from "@oazmi/kitchensink/alias"
 export { textDecoder, textEncoder } from "@oazmi/kitchensink/eightpack"
 export { ensureFileUrlIsLocalPath } from "@oazmi/kitchensink/pathman"
-export { isNull } from "@oazmi/kitchensink/struct"
+export { isArray, isNull, isRecord } from "@oazmi/kitchensink/struct"
 
 const
 	current_runtime = identifyCurrentRuntime(),
