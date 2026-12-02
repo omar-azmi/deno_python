@@ -3,6 +3,22 @@
  * @module
 */
 
+import { currentOs } from "../deps.ts"
+
+
+// on windows, the `C_LONG` and `C_ULONG` sizes are different from their unix counterparts.
+const
+	is_windows = currentOs === "windows",
+	c_long: Deno.NativeType = is_windows ? "i32" : "i64",
+	c_ulong: Deno.NativeType = is_windows ? "u32" : "u64"
+
+/** this variable is either the `Number` constructor or the `BigInt` constructor based on your os platform.
+ * it is intended to be used for converting your existing `number` or `bigint`
+ * into your system-compatible numeric format to be passed onto python ffi functions that accept an c `long` number.
+*/
+export const PyInt = c_long === "i32" ? Number : BigInt
+
+/** contains the python ffi symbols that this library uses. */
 export const PySymbols = {
 	Py_Initialize: {
 		parameters: [],
@@ -75,8 +91,15 @@ export const PySymbols = {
 	},
 
 	PyObject_Call: {
-		callback: true,
 		parameters: ["pointer", "pointer", "pointer"],
+		result: "pointer",
+	},
+
+	/** signature: `(callable: *PyObject, all_args: BigUint64Array<*PyObject>), number_of_positional_args: bigint, kw_args_names: null | *PyTuple.of(str)) => *PyObject`
+	 * if the return value is a null pointer (`null`), then it would indicate an exception.
+	*/
+	PyObject_Vectorcall: {
+		parameters: ["pointer", "buffer", "usize", "pointer"],
 		result: "pointer",
 	},
 
@@ -101,12 +124,12 @@ export const PySymbols = {
 	},
 
 	PyTuple_New: {
-		parameters: ["i32"],
+		parameters: ["isize"],
 		result: "pointer",
 	},
 
 	PyTuple_SetItem: {
-		parameters: ["pointer", "i32", "pointer"],
+		parameters: ["pointer", "isize", "pointer"],
 		result: "i32",
 	},
 
@@ -136,17 +159,17 @@ export const PySymbols = {
 	},
 
 	PyList_New: {
-		parameters: ["i32"],
+		parameters: ["isize"],
 		result: "pointer",
 	},
 
 	PyList_SetItem: {
-		parameters: ["pointer", "i32", "pointer"],
+		parameters: ["pointer", "isize", "pointer"],
 		result: "i32",
 	},
 
 	PyBool_FromLong: {
-		parameters: ["i32"],
+		parameters: [c_long],
 		result: "pointer",
 	},
 
@@ -160,23 +183,23 @@ export const PySymbols = {
 		result: "pointer",
 	},
 
-	PyLong_AsLong: {
+	PyLong_AsLongLong: {
 		parameters: ["pointer"],
-		result: "i32",
+		result: "i64",
 	},
 
-	PyLong_FromLong: {
-		parameters: ["i32"],
+	PyLong_FromLongLong: {
+		parameters: ["i64"],
 		result: "pointer",
 	},
 
-	PyLong_AsUnsignedLongMask: {
+	PyLong_AsUnsignedLongLong: {
 		parameters: ["pointer"],
-		result: "u32",
+		result: "u64",
 	},
 
-	PyLong_FromUnsignedLong: {
-		parameters: ["u32"],
+	PyLong_FromUnsignedLongLong: {
+		parameters: ["u64"],
 		result: "pointer",
 	},
 
@@ -186,17 +209,17 @@ export const PySymbols = {
 	},
 
 	PyUnicode_DecodeUTF8: {
-		parameters: ["buffer", "i32", "pointer"],
+		parameters: ["buffer", "isize", "pointer"],
 		result: "pointer",
 	},
 
 	PyList_Size: {
 		parameters: ["pointer"],
-		result: "i32",
+		result: "isize",
 	},
 
 	PyList_GetItem: {
-		parameters: ["pointer", "i32"],
+		parameters: ["pointer", "isize"],
 		result: "pointer",
 	},
 
@@ -247,11 +270,11 @@ export const PySymbols = {
 
 	PyTuple_Size: {
 		parameters: ["pointer"],
-		result: "i32",
+		result: "isize",
 	},
 
 	PyTuple_GetItem: {
-		parameters: ["pointer", "i32"],
+		parameters: ["pointer", "isize"],
 		result: "pointer",
 	},
 
@@ -264,4 +287,4 @@ export const PySymbols = {
 		parameters: ["pointer"],
 		result: "pointer",
 	},
-} as const
+} as const satisfies Deno.ForeignLibraryInterface

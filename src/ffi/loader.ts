@@ -17,7 +17,8 @@ const supported_versions: Array<[major: number, minor: number]> = [
 	[3, 11],
 	[3, 10],
 	[3, 9],
-	[3, 8],
+	// removed support for `3.8` because its `PyObject_Vectorcall` was named `_PyObject_Vectorcall` when experimental.
+	// [3, 8],
 ]
 
 export interface LoadDynamicLibraryConfig<S extends Deno.ForeignLibraryInterface> {

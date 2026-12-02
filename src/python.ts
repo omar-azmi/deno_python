@@ -3,8 +3,8 @@
  * @module
 */
 
-import { currentOs, isArray, isRecord, object_entries } from "./deps.ts"
-import type { LoadDynamicLibraryResult, PySymbols } from "./ffi/mod.ts"
+import { currentOs, isArray, isRecord, number_MAX_SAFE_INTEGER, object_entries } from "./deps.ts"
+import { PyInt, type LoadDynamicLibraryResult, type PySymbols } from "./ffi/mod.ts"
 import { cstr, SliceItemRegExp } from "./funcdefs.ts"
 
 
@@ -56,23 +56,34 @@ export interface PythonProxy {
 	[ProxiedPyObject]: PyObject
 }
 
-/** javascript types that can be converted to python objects ({@link PyObject}).
+/** javascript types that can be converted to python objects ({@link PyObject}), mostly via {@link PyObject.from}.
  *
  * below are the conversion rules:
- * - `number` becomes `int` or `float` depending on its value.
- *   if you need to specifically use `float` or `int`, use the {@link python.float}
- *   or {@link python.int} classes, like so: `python.float([42.0])`.
- * - `bigint` currently is casted as number and then transformed to `int` python type.
+ * - `number` **always** becomes a `float`.
+ *   > [!tip]
+ *   > if you need to specifically use an `int` without using a bigint,
+ *   > use the {@link python.int} class like so: `python.int([42])`.
+ *
+ * - `bigint` converts to a python `int` type.
+ *
  * - `null` and `undefined` become `None` in python.
- *   note that calling {@link PyObject.valueOf} on a python `None` will always return a `null`,
- *   even if the original `None` came about from an `undefined` value.
+ *   > [!important]
+ *   > calling {@link PyObject.valueOf} on a python `None` will always return a `null`,
+ *   > even if the original `None` came about from an `undefined` value.
+ *
  * - `boolean` becomes `bool` in python.
+ *
  * - `string` and `symbol` become `str` in python.
+ *
  * - `Array` becomes a `list` in python.
+ *
  * - `Map` and regular objects becomes `dict` in python.
- *   note that calling {@link PyObject.valueOf} on a python `dict` will always return a `Map`.
- *   this is because javascript objects can only have string keys, while python dictionaries can hold any type.
+ *   > [!important]
+ *   > calling {@link PyObject.valueOf} on a python `dict` will always return a `Map`.
+ *   > this is because javascript objects can only have string keys, while python dictionaries can hold any type.
+ *
  * - `Set` becomes a `set` in python.
+ *
  * - {@link Callback} (a custom type) becomes a python function.
  *   the first argument passed is an object containing `kwargs`, and rest of the arguments are positional.
  *
@@ -312,10 +323,7 @@ export class PyObject {
 
 				if (typeof name === "string" && /^\d+$/.test(name)) {
 					if (this.isInstance(python.list) || this.isInstance(python.tuple)) {
-						const item = py.PyList_GetItem(
-							this.handle,
-							parseInt(name),
-						)
+						const item = py.PyList_GetItem(this.handle, BigInt(name))
 						if (item !== null) {
 							return new PyObject(item).proxy
 						}
@@ -369,7 +377,7 @@ export class PyObject {
 				} else if ((this.isInstance(python.list)) && /^\d+$/.test(name)) {
 					py.PyList_SetItem(
 						this.handle,
-						Number(name),
+						BigInt(name),
 						PyObject.from(value).handle,
 					)
 					return true
@@ -420,34 +428,26 @@ export class PyObject {
 		return comparison === 1
 	}
 
-	/** Creates a new Python object from the given JS value.
+	/** creates a new python object from the given javascript value.
 	 *
-	 * Only functions are not supported.
+	 * refer to the conversion table listed in {@link PythonConvertible} to understand how the conversions work.
+	 * right now, functions are not supported. (TODO: but functions do seem to be handled, no?)
 	 *
-	 * @param v JS Value
-	 * @returns Python object
+	 * @param v a javascript value.
+	 * @returns a python object derived from the javascript value.
 	*/
 	static from<T extends PythonConvertible>(v: T): PyObject {
 		switch (typeof v) {
 			case "boolean": {
-				return new PyObject(
-					py.PyBool_FromLong(v ? 1 : 0),
-				)
+				return new PyObject(py.PyBool_FromLong(PyInt(v ? 1 : 0)))
 			}
 
 			case "number": {
-				if (Number.isInteger(v)) {
-					return new PyObject(py.PyLong_FromLong(v))
-				} else {
-					return new PyObject(py.PyFloat_FromDouble(v))
-				}
+				return new PyObject(py.PyFloat_FromDouble(v))
 			}
 
 			case "bigint": {
-				// TODO
-				return new PyObject(
-					py.PyLong_FromLong(Number(v)),
-				)
+				return new PyObject(py.PyLong_FromLongLong(v))
 			}
 
 			case "object": {
@@ -457,9 +457,11 @@ export class PyObject {
 					const proxy = v as PythonProxy
 					return proxy[ProxiedPyObject]
 				} else if (isArray(v)) {
-					const list = py.PyList_New(v.length)
-					for (let i = 0; i < v.length; i++) {
-						py.PyList_SetItem(list, i, PyObject.from(v[i]).owned.handle)
+					const
+						length = v.length,
+						list = py.PyList_New(BigInt(length))
+					for (let i = 0; i < length; i++) {
+						py.PyList_SetItem(list, BigInt(i), PyObject.from(v[i]).owned.handle)
 					}
 					return new PyObject(list)
 				} else if (v instanceof Callback) {
@@ -536,11 +538,7 @@ export class PyObject {
 					encoder = new TextEncoder(),
 					u8 = encoder.encode(str)
 				return new PyObject(
-					py.PyUnicode_DecodeUTF8(
-						u8,
-						u8.byteLength,
-						null,
-					),
+					py.PyUnicode_DecodeUTF8(u8, BigInt(u8.byteLength), null),
 				)
 			}
 
@@ -577,9 +575,9 @@ export class PyObject {
 		const
 			py_objects = value.map((value) => this.from(value)),
 			length = py_objects.length,
-			py_tuple_ptr = py.PyTuple_New(length)
+			py_tuple_ptr = py.PyTuple_New(BigInt(length))
 		for (let i = 0; i < length; i++) {
-			py.PyTuple_SetItem(py_tuple_ptr, i, py_objects[i].owned.handle)
+			py.PyTuple_SetItem(py_tuple_ptr, BigInt(i), py_objects[i].owned.handle)
 		}
 		return py_tuple_ptr
 	}
@@ -671,17 +669,25 @@ export class PyObject {
 
 	/** Casts a Bool Python object as JS Boolean value. */
 	asBoolean(): boolean {
-		return py.PyLong_AsLong(this.handle) === 1
+		return this.asBigInt() === 1n
 	}
 
-	/** Casts a Int Python object as JS Number value. */
-	asLong(): number {
-		return py.PyLong_AsLong(this.handle) as number
+	/** casts a python `int` object to a js `number`, without checking if it is truly smaller than `Number.MAX_SAFE_INTEGER`.
+	 * use this when you are fairly certain that your integers won't be that large,
+	 * otherwise use {@link asBigInt} when handling pointers and very large integers.
+	*/
+	asInt(): number {
+		return Number(py.PyLong_AsLongLong(this.handle))
+	}
+
+	/** get a large python `int` object as a js `bigint`. */
+	asBigInt(): bigint {
+		return py.PyLong_AsLongLong(this.handle)
 	}
 
 	/** Casts a Float (Double) Python object as JS Number value. */
 	asDouble(): number {
-		return py.PyFloat_AsDouble(this.handle) as number
+		return py.PyFloat_AsDouble(this.handle)
 	}
 
 	/** Casts a String Python object as JS String value. */
@@ -705,10 +711,11 @@ export class PyObject {
 	 * But this only supports returning a Map.
 	*/
 	asDict(): Map<PythonConvertible, PythonConvertible> {
-		const dict = new Map<PythonConvertible, PythonConvertible>()
-		const keys = py.PyDict_Keys(this.handle)
-		const length = py.PyList_Size(keys) as number
-		for (let i = 0; i < length; i++) {
+		const
+			dict = new Map<PythonConvertible, PythonConvertible>(),
+			keys = py.PyDict_Keys(this.handle),
+			length = py.PyList_Size(keys)
+		for (let i = 0n; i < length; i++) {
 			const key = new PyObject(
 				py.PyList_GetItem(keys, i),
 			)
@@ -741,13 +748,12 @@ export class PyObject {
 
 	/** Casts a Tuple Python object as JS Array value. */
 	asTuple(): PythonConvertible[] {
-		const tuple = new Array<PythonConvertible>()
-		const length = py.PyTuple_Size(this.handle) as number
-		for (let i = 0; i < length; i++) {
-			tuple.push(
-				new PyObject(py.PyTuple_GetItem(this.handle, i))
-					.valueOf(),
-			)
+		const
+			tuple = new Array<PythonConvertible>(),
+			length = py.PyTuple_Size(this.handle)
+		for (let i = 0n; i < length; i++) {
+			const item = new PyObject(py.PyTuple_GetItem(this.handle, i)).valueOf()
+			tuple.push(item)
 		}
 		return tuple
 	}
@@ -769,7 +775,8 @@ export class PyObject {
 		} else if (
 			Deno.UnsafePointer.equals(type, python.int[ProxiedPyObject].handle)
 		) {
-			return this.asLong()
+			const value = this.asInt()
+			return value <= number_MAX_SAFE_INTEGER ? value : this.asBigInt()
 		} else if (
 			Deno.UnsafePointer.equals(type, python.float[ProxiedPyObject].handle)
 		) {
@@ -798,6 +805,8 @@ export class PyObject {
 			return this.proxy
 		}
 	}
+
+	// TODO: add a `typeOf` method that would return `"list" | "tuple" | "str" | "dict" | etc...`
 
 	/** call this {@link PyObject} as a python function.
 	 *
@@ -845,8 +854,7 @@ export class PyObject {
 
 	/** Returns `str` representation of the Python object. */
 	toString(): string {
-		return new PyObject(py.PyObject_Str(this.handle))
-			.asString()!
+		return new PyObject(py.PyObject_Str(this.handle)).asString()!
 	}
 
 	[Symbol.for("Deno.customInspect")](): string {
@@ -1060,7 +1068,7 @@ function toSlice(sliceList: string): PyObject {
 		const pySlicesHandle = sliceList.split(",").map(toSlice)
 		return python.tuple([pySlicesHandle])[ProxiedPyObject]
 	} else if (/^\s*-?\d+\s*$/.test(sliceList)) {
-		return PyObject.from(parseInt(sliceList))
+		return PyObject.from(BigInt(sliceList))
 	} else if (/^\s*\.\.\.\s*$/.test(sliceList)) {
 		return PyObject.from(python.Ellipsis)
 	} else {
@@ -1068,8 +1076,7 @@ function toSlice(sliceList: string): PyObject {
 			.split(":")
 			.map((
 				bound,
-			) => (/^\s*-?\d+\s*$/.test(bound) ? parseInt(bound) : undefined))
-
+			) => (/^\s*-?\d+\s*$/.test(bound) ? BigInt(bound) : undefined))
 		const pySliceHandle = py.PySlice_New(
 			PyObject.from(start).handle,
 			PyObject.from(stop).handle,

@@ -5,5 +5,5 @@
 
 export type * from "./loader.ts"
 export { loadDynamicLibrary, searchPyDynamicLibrary } from "./loader.ts"
-export { PySymbols } from "./symbols.ts"
+export { PyInt, PySymbols } from "./symbols.ts"
 

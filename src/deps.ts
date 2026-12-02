@@ -3,7 +3,7 @@
 import { getSystemInfo, identifyCurrentRuntime } from "@oazmi/kitchensink/crossenv"
 
 
-export { object_entries, object_fromEntries } from "@oazmi/kitchensink/alias"
+export { number_MAX_SAFE_INTEGER, object_entries, object_fromEntries } from "@oazmi/kitchensink/alias"
 export { textDecoder, textEncoder } from "@oazmi/kitchensink/eightpack"
 export { ensureFileUrlIsLocalPath } from "@oazmi/kitchensink/pathman"
 export { isArray, isNull, isRecord } from "@oazmi/kitchensink/struct"
