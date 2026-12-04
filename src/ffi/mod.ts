@@ -5,5 +5,5 @@
 
 export type * from "./loader.ts"
 export { loadDynamicLibrary, searchPyDynamicLibrary } from "./loader.ts"
-export { PyInt, PySymbols } from "./symbols.ts"
+export { PY_VECTORCALL_ARGUMENTS_OFFSET, PyInt, PySymbols } from "./symbols.ts"
 

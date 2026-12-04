@@ -3,8 +3,8 @@
  * @module
 */
 
-import { currentOs, isArray, isRecord, number_MAX_SAFE_INTEGER, object_entries } from "./deps.ts"
-import { PyInt, type LoadDynamicLibraryResult, type PySymbols } from "./ffi/mod.ts"
+import { currentOs, isArray, isRecord, number_MAX_SAFE_INTEGER, object_entries, object_keys, object_values, textDecoder, textEncoder } from "./deps.ts"
+import { PY_VECTORCALL_ARGUMENTS_OFFSET, PyInt, type LoadDynamicLibraryResult, type PySymbols } from "./ffi/mod.ts"
 import { cstr, SliceItemRegExp } from "./funcdefs.ts"
 
 
@@ -231,6 +231,8 @@ export class PyObject {
 	*/
 	get owned(): PyObject {
 		py.Py_IncRef(this.handle)
+		// TODO: isn't registering the same object multiple times pointless?
+		// wouldn't it make sense to do this just once in the constructor, and never again?
 		refregistry.register(this, this.handle)
 		return this
 	}
@@ -474,7 +476,7 @@ export class PyObject {
 					const LE = new Uint8Array(new Uint32Array([0x12345678]).buffer)[0] !== 0x7
 
 					const name = "JSCallback:" + (v.callback.name || "anonymous")
-					v._nameBuf = new TextEncoder().encode(`${name}\0`)
+					v._nameBuf = cstr(name)
 					view.setBigUint64(
 						0,
 						BigInt(
@@ -495,9 +497,7 @@ export class PyObject {
 					// We're not using the correct arguments name, but just using dummy ones (because they're not accessible in js)
 					const fnArgs = [...Array(v.callback.length).keys()]
 						.map((_, i) => String.fromCharCode(97 + i)).join(",")
-					v._docBuf = new TextEncoder().encode(
-						`${name}(${fnArgs}${SIGNATURE_END_MARKER}\0`,
-					)
+					v._docBuf = cstr(`${name}(${fnArgs}${SIGNATURE_END_MARKER}`)
 					view.setBigUint64(
 						24,
 						BigInt(
@@ -533,13 +533,7 @@ export class PyObject {
 
 			case "symbol":
 			case "string": {
-				const
-					str = String(v),
-					encoder = new TextEncoder(),
-					u8 = encoder.encode(str)
-				return new PyObject(
-					py.PyUnicode_DecodeUTF8(u8, BigInt(u8.byteLength), null),
-				)
+				return this.newStr(String(v))
 			}
 
 			case "undefined": {
@@ -570,22 +564,52 @@ export class PyObject {
 
 	// TODO: create `newRaw${BuiltInType}` and `new${BuiltInType}` static methods for all builtin types, and reduce the clutter of the `from` method.
 
-	/** {@inheritDoc newTuple} */
-	protected static newRawTuple(value: Array<PythonConvertible>): Deno.PointerValue {
+	/** {@inheritDoc newStr} */
+	protected static newRawStr(value: string): Deno.PointerValue {
 		const
-			py_objects = value.map((value) => this.from(value)),
-			length = py_objects.length,
+			buf = textEncoder.encode(value),
+			py_str_ptr = py.PyUnicode_FromStringAndSize(buf, BigInt(buf.byteLength))
+		return py_str_ptr
+	}
+
+	/** creates a new python `str` from the given javascript string.
+	 *
+	 * @param value a javascript `string`.
+	 * @returns a python `str` object.
+	*/
+	protected static newStr(value: string): PyObject {
+		return new PyObject(this.newRawStr(value))
+	}
+
+	/** {@inheritDoc newTuple} */
+	protected static newRawTupleFromHandles(py_object_handles: Array<Deno.PointerValue>): Deno.PointerValue {
+		// IMPORTANT: this function takes ownership of all of the provided `py_object_handles`.
+		// in other words, do not run `Py_DecRef` on these handles afterwards if their RC is `1` right before you pass them here.
+		// this includes situations where your `Py_DecRef` will run automatically upon your `FinalizationRegistry`
+		// detection of your host `PyObject` going out of scope.
+		// (under this circumstance, you would use the `.owned` method to increment the RC beforehand.)
+		const
+			length = py_object_handles.length,
 			py_tuple_ptr = py.PyTuple_New(BigInt(length))
 		for (let i = 0; i < length; i++) {
-			py.PyTuple_SetItem(py_tuple_ptr, BigInt(i), py_objects[i].owned.handle)
+			py.PyTuple_SetItem(py_tuple_ptr, BigInt(i), py_object_handles[i])
 		}
 		return py_tuple_ptr
+	}
+
+	/** {@inheritDoc newTuple} */
+	protected static newRawTuple(values: Array<PythonConvertible>): Deno.PointerValue {
+		// TODO: increment the PyRefCount of any element in `values` that is a `PyObject`,
+		// since tuples _take_ ownership of the item passed over to them, and if you don't increment its RC,
+		// and the GC kicks in at the right moment while your passed object is out of scope, that object might get lost.
+		const py_object_handles = values.map((value) => this.from(value).owned.handle)
+		return this.newRawTupleFromHandles(py_object_handles)
 	}
 
 	/** creates a new python `tuple` from the given javascript array of convertible objects.
 	 *
 	 * @param value an array of {PythonConvertible} objects.
-	 * @returns a python object.
+	 * @returns a python `tuple` object.
 	*/
 	static newTuple(value: Array<PythonConvertible>): PyObject {
 		return new PyObject(this.newRawTuple(value))
@@ -607,6 +631,7 @@ export class PyObject {
 				py_key.owned.handle,
 				py_value.owned.handle,
 			)
+			// unlike `PyTuple` and `PyList`, `PyDict` does not take ownership of the key and value objects it is given.
 			py.Py_DecRef(py_key.handle)
 			py.Py_DecRef(py_value.handle)
 		}
@@ -616,7 +641,7 @@ export class PyObject {
 	/** creates a new python `dict` from the given javascript array of convertible objects.
 	 *
 	 * @param value a regular record object (key-value pair `Object`) or a hashmap (`Map`).
-	 * @returns a python object.
+	 * @returns a python `dict` object.
 	*/
 	static newDict(value: Record<PropertyKey, PythonConvertible> | Map<PythonConvertible, PythonConvertible>): PyObject {
 		return new PyObject(this.newRawDict(value))
@@ -690,10 +715,16 @@ export class PyObject {
 		return py.PyFloat_AsDouble(this.handle)
 	}
 
-	/** Casts a String Python object as JS String value. */
-	asString(): string | null {
-		const str = py.PyUnicode_AsUTF8(this.handle)
-		return str !== null ? Deno.UnsafePointerView.getCString(str) : null
+	/** casts an `str` python object to a js `string` value (including the support of intermediate null terminator characters `\x00`). */
+	asString(): string {
+		const
+			usize_str_byte_length_ptr = new BigUint64Array(1),
+			str_ptr = py.PyUnicode_AsUTF8AndSize(this.handle, usize_str_byte_length_ptr)
+		if (str_ptr === null) { throw new Error("[PyObject.asString]: failed to acquire utf-8 encoded string from your `PyObject`.") }
+		const usize_str_byte_length = Number(usize_str_byte_length_ptr[0])
+		if (usize_str_byte_length === 0) { return "" }
+		const buf = Deno.UnsafePointerView.getArrayBuffer(str_ptr, usize_str_byte_length)
+		return textDecoder.decode(buf)
 	}
 
 	/** Casts a List Python object as JS Array value. */
@@ -826,28 +857,37 @@ export class PyObject {
 		if (!isArray(positional)) {
 			throw new TypeError("[PyObject.call] a proxied python function's positional arguments must be an array.")
 		}
-		if (
-			!isRecord(named)
-			|| named instanceof Map
+		if (!(isRecord(named) && !(
+			named instanceof Map
 			|| named instanceof Set
-		) {
+		))) {
 			throw new TypeError("[PyObject.call] a proxied python function's named keyword arguments must be a record (`Record<string, PythonConvertible>`).")
 		}
 
+		// TODO: add a zero argument shortcut here.
 		const
-			args = PyObject.newRawTuple(positional),
-			kwargs = PyObject.newRawDict(named),
-			// TODO: in the future, replace `PyObject_Call` with `PyObject_VectorCall` (which will need to be added to the symbols as well),
-			// as it does not require a dict for kwargs, and hence saves up time without string hashing.
-			result_ptr = py.PyObject_Call(this.handle, args, kwargs)
+			named_keys = object_keys(named),
+			named_values = object_values(named),
+			keep_alive_all_args = [...positional, ...named_values].map((value) => PyObject.from(value)),
+			keep_alive_all_args_length = keep_alive_all_args.length,
+			// the `1 + ` below is for the `self` argument, when using the `PY_VECTORCALL_ARGUMENTS_OFFSET` optimization.
+			all_args_buf_with_self = new BigUint64Array(1 + keep_alive_all_args_length),
+			all_args_buf = all_args_buf_with_self.subarray(1)
+		for (let i = 0; i < keep_alive_all_args_length; i++) {
+			all_args_buf[i] = Deno.UnsafePointer.value(keep_alive_all_args[i].handle)
+		}
+		const
+			nargsf = BigInt(positional.length) | PY_VECTORCALL_ARGUMENTS_OFFSET,
+			named_keys_py_object_handles = named_keys.map((key) => PyObject.newRawStr(key)),
+			kwargs_ptr = named_keys.length === 0 ? null
+				: PyObject.newRawTupleFromHandles(named_keys_py_object_handles),
+			result_ptr = py.PyObject_Vectorcall(this.handle, all_args_buf, nargsf, kwargs_ptr)
 
-		py.Py_DecRef(args)
-		py.Py_DecRef(kwargs)
-
+		py.Py_DecRef(kwargs_ptr)
 		maybeThrowError()
 
 		const py_result_object = new PyObject(result_ptr)
-		// `PyObject_Call` returns a new reference. we must register it so GC releases it later.
+		// `PyObject_Vectorcall` returns a new reference. we must register it so GC releases it later.
 		refregistry.register(py_result_object, result_ptr)
 		return py_result_object
 	}

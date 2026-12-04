@@ -18,6 +18,15 @@ const
 */
 export const PyInt = c_long === "i32" ? Number : BigInt
 
+/** this flag must be used on the `number_of_positional_args` bigint parameter of {@link PySymbols.PyObject_Vectorcall}.
+ * it lets you declare that `&all_args[0] - 8` (aka `&all_args[-1]`) is free for python to use to insert a `self` reference when needed,
+ * and that way, python won't have to copy over your array to a newly allocated region to prepend a pointer to the beginning.
+ *
+ * this symbol is defined in: [`v3.9.0/Include/cpython/abstract.h#L57`](https://github.com/python/cpython/blob/v3.9.0/Include/cpython/abstract.h#L57).
+ * and its documentation is here: [`v3.9.0/Include/cpython/abstract.h##L84-L101`](https://github.com/python/cpython/blob/v3.9.0/Include/cpython/abstract.h#L84-L101)
+*/
+export const PY_VECTORCALL_ARGUMENTS_OFFSET = 1n << 63n
+
 /** contains the python ffi symbols that this library uses. */
 export const PySymbols = {
 	Py_Initialize: {
@@ -88,11 +97,6 @@ export const PySymbols = {
 	PyObject_DelItem: {
 		parameters: ["pointer", "pointer"],
 		result: "i32",
-	},
-
-	PyObject_Call: {
-		parameters: ["pointer", "pointer", "pointer"],
-		result: "pointer",
 	},
 
 	/** signature: `(callable: *PyObject, all_args: BigUint64Array<*PyObject>), number_of_positional_args: bigint, kw_args_names: null | *PyTuple.of(str)) => *PyObject`
@@ -203,13 +207,13 @@ export const PySymbols = {
 		result: "pointer",
 	},
 
-	PyUnicode_AsUTF8: {
-		parameters: ["pointer"],
+	PyUnicode_AsUTF8AndSize: {
+		parameters: ["pointer", "buffer"],
 		result: "pointer",
 	},
 
-	PyUnicode_DecodeUTF8: {
-		parameters: ["buffer", "isize", "pointer"],
+	PyUnicode_FromStringAndSize: {
+		parameters: ["buffer", "isize"],
 		result: "pointer",
 	},
 
